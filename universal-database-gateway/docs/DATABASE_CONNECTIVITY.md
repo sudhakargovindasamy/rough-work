@@ -1,62 +1,46 @@
-# Database Connectivity Guide
+# Database Connectivity Guide (11 Supported Engines)
 
 ## Connector Architecture
 
 Every database engine implements `DatabaseConnector`:
 
-- `getDatabaseType()` — returns the `DatabaseType` enum value.
+- `getDatabaseType()` — returns the `DatabaseType` enum value (incl. `isEmbedded()`).
 - `getDriverClassName()` — JDBC driver class.
 - `buildJdbcUrl(spec)` — generates vendor-specific JDBC URL (never includes plaintext password).
 - `buildDriverProperties(spec)` — configures timeouts, SSL/TLS mode, and hardening flags.
-- `getValidationQuery()` — lightweight health check (`SELECT 1`, or `SELECT 1 FROM DUAL` for Oracle).
+- `getValidationQuery()` — lightweight health check (`SELECT 1`, `SELECT 1 FROM DUAL` for Oracle, `SELECT 1 FROM SYSIBM.SYSDUMMY1` for Db2).
 - `quoteIdentifier(name)` — dialect-safe quoting (`"`, `` ` ``, or `[...]`).
 - `buildPaginatedSelectSql(...)` — server-side pagination (`LIMIT/OFFSET` or `OFFSET ... FETCH NEXT ... ROWS ONLY`).
 
-`DatabaseConnectorFactory` automatically discovers all Spring-managed `DatabaseConnector` beans. `DatabaseDriverRegistry` checks classpath availability of each JDBC driver at startup and exposes readiness via `GET /api/database-types`.
+`DatabaseConnectorFactory` automatically discovers all Spring-managed `DatabaseConnector` beans. `DatabaseDriverRegistry` verifies classpath availability of each JDBC driver at startup and exposes readiness via `GET /api/database-types`.
 
-## Vendor Details
+## Supported Engines
 
-### PostgreSQL
-- URL: `jdbc:postgresql://<host>:<port>/<database>`
-- SSL modes: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`
-- Identifier quoting: `"identifier"`
+| Engine | JDBC URL Pattern | Default Port | Validation Query | Notes |
+| --- | --- | ---: | --- | --- |
+| **PostgreSQL** | `jdbc:postgresql://host:port/db` | `5432` | `SELECT 1` | Supports Supabase Session pooler (`sslmode=require`) |
+| **MySQL** | `jdbc:mysql://host:port/db` | `3306` | `SELECT 1` | `allowMultiQueries=false`, `allowLoadLocalInfile=false`, `autoDeserialize=false` |
+| **Oracle** | `jdbc:oracle:thin:@//host:port/service` or `@host:port:sid` | `1521` | `SELECT 1 FROM DUAL` | Supports `SERVICE_NAME`, `SID`, and `tcps://` SSL |
+| **SQL Server** | `jdbc:sqlserver://host:port;databaseName=db` | `1433` | `SELECT 1` | Configurable `encrypt` & `trustServerCertificate` |
+| **MariaDB** | `jdbc:mariadb://host:port/db` | `3306` | `SELECT 1` | `allowMultiQueries=false`, `allowLocalInfile=false` |
+| **CockroachDB** | `jdbc:postgresql://host:port/db` | `26257` | `SELECT 1` | Uses PostgreSQL JDBC driver (`sslmode=require`) |
+| **ClickHouse** | `jdbc:clickhouse:http(s)://host:port/db` | `8123` / `8443` | `SELECT 1` | HTTP/HTTPS JDBC with compression enabled |
+| **IBM Db2** | `jdbc:db2://host:port/db` | `50000` | `SELECT 1 FROM SYSIBM.SYSDUMMY1` | `sslConnection=true|false`, `FETCH NEXT ... ROWS ONLY` |
+| **Amazon Redshift** | `jdbc:redshift://host:port/db` | `5439` | `SELECT 1` | Official Redshift JDBC 4.2 driver |
+| **SQLite** | `jdbc:sqlite:<path>` or `:memory:` | embedded (`0`) | `SELECT 1` | Path-traversal guarded, `open_mode=1` when read-only |
+| **DuckDB** | `jdbc:duckdb:<path>` or `jdbc:duckdb:` | embedded (`0`) | `SELECT 1` | Path-traversal guarded, `duckdb.read_only=true` when read-only |
 
-### MySQL
-- URL: `jdbc:mysql://<host>:<port>/<database>`
-- Hardening: `allowMultiQueries=false`, `allowLoadLocalInfile=false`, `autoDeserialize=false`
-- SSL modes: `DISABLED`, `PREFERRED`, `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`
-- Identifier quoting: `` `identifier` ``
+## Embedded Database Safety (SQLite & DuckDB)
 
-### Oracle Database
-- Service Name mode: `jdbc:oracle:thin:@//<host>:<port>/<serviceName>`
-- SID mode: `jdbc:oracle:thin:@<host>:<port>:<sid>`
-- SSL/TCPS mode: `jdbc:oracle:thin:@tcps://<host>:<port>/<serviceName>`
-- Validation query: `SELECT 1 FROM DUAL`
-- Pagination: `OFFSET <offset> ROWS FETCH NEXT <limit> ROWS ONLY`
-
-### Microsoft SQL Server
-- URL: `jdbc:sqlserver://<host>:<port>;databaseName=<database>`
-- SSL properties: `encrypt=true|false`, `trustServerCertificate=true|false`
-- Identifier quoting: `[identifier]`
-- Pagination: `OFFSET <offset> ROWS FETCH NEXT <limit> ROWS ONLY`
-
-### MariaDB
-- URL: `jdbc:mariadb://<host>:<port>/<database>`
-- Hardening: `allowMultiQueries=false`, `allowLocalInfile=false`
-- SSL modes: `disable`, `trust`, `verify-ca`, `verify-full`
-- Identifier quoting: `` `identifier` ``
-
-## Connection Pooling (HikariCP)
-
-- One isolated `HikariDataSource` per connected `DatabaseConnection.id`.
-- Defaults: `maxPoolSize=5` (hard cap configurable via `gateway.database.pool.hard-max-size`, default `20`).
-- Global cap: `gateway.database.pool.max-active-pools` (default `100`).
-- Pools are cleanly closed on disconnect, connection edit, connection delete, and application shutdown (`@PreDestroy`).
+- `SQLiteConnector.validateEmbeddedPath()` blocks `..`, null bytes, nested `jdbc:` strings, and OS system directories (`/etc/`, `/proc/`, `/sys/`, `C:\Windows\`).
+- Pool size is forced to `1` for embedded engines to prevent file-locking contention.
+- No username or password is required for SQLite or DuckDB.
 
 ## Adding a New Database Engine
 
 1. Add the JDBC driver dependency to `backend/pom.xml`.
 2. Add the enum constant to `DatabaseType`.
 3. Create `<DbName>Connector extends AbstractJdbcConnector` annotated with `@Component`.
-4. Add unit tests in `DatabaseConnectorFactoryTest`.
-5. Update the frontend selector label/badge in `ConnectionFormPage.tsx` and `DbBadge.tsx`.
+4. Add a Flyway migration expanding `chk_db_type` in `database_connections`.
+5. Add unit tests in `DatabaseConnectorFactoryTest`.
+6. Update `types.ts`, `DbBadge.tsx`, `ConnectionFormPage.tsx`, and `SqlEditorPage.tsx`.

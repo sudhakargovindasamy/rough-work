@@ -88,10 +88,12 @@ public class DatabaseConnectionService {
 
     public TestConnectionResponse testConnection(AuthenticatedUser actor, ConnectionRequest request) {
         rateLimitService.checkConnectionTestLimit(actor.userId().toString());
-        validatePasswordPresent(request.password());
-        networkPolicyValidator.validateTarget(request.host(), request.port());
+        validateNetworkRequest(request);
+        if (!request.dbType().isEmbedded()) {
+            validatePasswordPresent(request.password());
+        }
 
-        DatabaseConnectionSpec spec = toSpec(UUID.randomUUID(), request, request.password());
+        DatabaseConnectionSpec spec = toSpec(UUID.randomUUID(), request, safePassword(request.password()));
         DatabaseConnector connector = connectorFactory.getConnector(spec.dbType());
         try {
             DatabaseConnector.TestConnectionResult res = connector.testConnection(spec);
@@ -111,8 +113,10 @@ public class DatabaseConnectionService {
         if (actor.isReadOnlyRole()) {
             throw new SecurityPolicyException("FORBIDDEN", "Read-only users cannot create database connections.");
         }
-        validatePasswordPresent(request.password());
-        networkPolicyValidator.validateTarget(request.host(), request.port());
+        validateNetworkRequest(request);
+        if (!request.dbType().isEmbedded()) {
+            validatePasswordPresent(request.password());
+        }
 
         Tenant tenant = tenantRepository.findById(actor.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Tenant not found."));
@@ -131,7 +135,7 @@ public class DatabaseConnectionService {
         entity.setTenantId(actor.tenantId());
         entity.setCreatedBy(actor.userId());
         applyFields(entity, request);
-        entity.setEncryptedPassword(encryptionService.encrypt(request.password()));
+        entity.setEncryptedPassword(encryptionService.encrypt(safePassword(request.password())));
         entity.setEncryptionKeyVersion(encryptionService.getKeyVersion());
         entity.setStatus(ConnectionStatus.DISCONNECTED);
 
@@ -167,7 +171,7 @@ public class DatabaseConnectionService {
     @Transactional
     public ConnectionResponse updateConnection(AuthenticatedUser actor, UUID id, ConnectionRequest request) {
         DatabaseConnection entity = requireManageableConnection(actor, id);
-        networkPolicyValidator.validateTarget(request.host(), request.port());
+        validateNetworkRequest(request);
 
         if (connectionRepository.existsByTenantIdAndNameIgnoreCaseAndIdNot(
                 actor.tenantId(), request.name().trim(), id)) {
@@ -177,7 +181,7 @@ public class DatabaseConnectionService {
 
         applyFields(entity, request);
         if (request.password() != null && !request.password().isBlank()) {
-            entity.setEncryptedPassword(encryptionService.encrypt(request.password()));
+            entity.setEncryptedPassword(encryptionService.encrypt(safePassword(request.password())));
             entity.setEncryptionKeyVersion(encryptionService.getKeyVersion());
         }
 
@@ -205,7 +209,9 @@ public class DatabaseConnectionService {
     @Transactional
     public ConnectionResponse connect(AuthenticatedUser actor, UUID id) {
         DatabaseConnection entity = requireViewableConnection(actor, id);
-        networkPolicyValidator.validateTarget(entity.getHost(), entity.getPort());
+        if (!entity.getDbType().isEmbedded()) {
+            networkPolicyValidator.validateTarget(entity.getHost(), entity.getPort());
+        }
 
         String decryptedPassword = encryptionService.decrypt(entity.getEncryptedPassword());
         DatabaseConnectionSpec spec = toSpec(entity, decryptedPassword);
@@ -318,24 +324,45 @@ public class DatabaseConnectionService {
     }
 
     private void applyFields(DatabaseConnection entity, ConnectionRequest request) {
+        boolean embedded = request.dbType().isEmbedded();
         entity.setName(request.name().trim());
         entity.setDescription(request.description() != null ? request.description().trim() : null);
         entity.setDbType(request.dbType());
-        entity.setHost(request.host().trim());
-        entity.setPort(request.port());
+        entity.setHost(embedded ? "local" : request.host().trim());
+        entity.setPort(embedded ? 0 : request.port());
         entity.setDatabaseName(request.databaseName().trim());
         entity.setOracleConnectionMode(request.dbType() == DatabaseType.ORACLE
                 ? (request.oracleConnectionMode() != null ? request.oracleConnectionMode() : OracleConnectionMode.SERVICE_NAME)
                 : null);
-        entity.setUsername(request.username().trim());
-        entity.setSslEnabled(request.sslEnabled());
-        entity.setSslMode(request.sslMode());
-        entity.setSslTrustServerCert(request.sslTrustServerCert());
+        entity.setUsername(embedded ? "" : request.username().trim());
+        entity.setSslEnabled(!embedded && request.sslEnabled());
+        entity.setSslMode(embedded ? null : request.sslMode());
+        entity.setSslTrustServerCert(!embedded && request.sslTrustServerCert());
         entity.setConnectionTimeoutMs(request.connectionTimeoutMs() != null ? request.connectionTimeoutMs() : 10_000);
         entity.setQueryTimeoutSeconds(request.queryTimeoutSeconds() != null ? request.queryTimeoutSeconds() : dbProperties.query().defaultTimeoutSeconds());
-        int maxPool = request.maxPoolSize() != null ? request.maxPoolSize() : dbProperties.pool().defaultMaxSize();
+        int maxPool = embedded ? 1 : (request.maxPoolSize() != null ? request.maxPoolSize() : dbProperties.pool().defaultMaxSize());
         entity.setMaxPoolSize(Math.min(dbProperties.pool().hardMaxSize(), Math.max(1, maxPool)));
         entity.setReadOnly(request.readOnly() != null ? request.readOnly() : !dbProperties.query().allowWriteByDefault());
+    }
+
+    private void validateNetworkRequest(ConnectionRequest request) {
+        if (request.dbType().isEmbedded()) {
+            return;
+        }
+        if (request.host() == null || request.host().isBlank()) {
+            throw new GatewayException("HOST_REQUIRED", "Hostname or IP address is required.", HttpStatus.BAD_REQUEST);
+        }
+        if (request.port() < 1 || request.port() > 65535) {
+            throw new GatewayException("INVALID_PORT", "Port must be between 1 and 65535.", HttpStatus.BAD_REQUEST);
+        }
+        if (request.username() == null || request.username().isBlank()) {
+            throw new GatewayException("USERNAME_REQUIRED", "Database username is required.", HttpStatus.BAD_REQUEST);
+        }
+        networkPolicyValidator.validateTarget(request.host(), request.port());
+    }
+
+    private String safePassword(String password) {
+        return password == null ? "" : password;
     }
 
     private DatabaseConnectionSpec toSpec(DatabaseConnection e, String password) {

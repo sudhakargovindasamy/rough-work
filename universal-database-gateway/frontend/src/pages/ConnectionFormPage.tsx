@@ -24,6 +24,12 @@ const DEFAULT_PORTS: Record<DatabaseType, number> = {
   ORACLE: 1521,
   SQL_SERVER: 1433,
   MARIADB: 3306,
+  COCKROACHDB: 26257,
+  CLICKHOUSE: 8123,
+  DB2: 50000,
+  REDSHIFT: 5439,
+  SQLITE: 0,
+  DUCKDB: 0,
 }
 
 const DEFAULT_SSL_MODES: Record<DatabaseType, string[]> = {
@@ -32,7 +38,29 @@ const DEFAULT_SSL_MODES: Record<DatabaseType, string[]> = {
   ORACLE: ['REQUIRED', 'OPTIONAL'],
   SQL_SERVER: ['true', 'false'],
   MARIADB: ['disable', 'trust', 'verify-ca', 'verify-full'],
+  COCKROACHDB: ['require', 'verify-full', 'disable'],
+  CLICKHOUSE: ['true', 'false'],
+  DB2: ['true', 'false'],
+  REDSHIFT: ['require', 'verify-full', 'verify-ca', 'disable'],
+  SQLITE: [],
+  DUCKDB: [],
 }
+
+const ENGINE_LABELS: Record<DatabaseType, string> = {
+  POSTGRESQL: 'PostgreSQL',
+  MYSQL: 'MySQL',
+  ORACLE: 'Oracle',
+  SQL_SERVER: 'SQL Server',
+  MARIADB: 'MariaDB',
+  COCKROACHDB: 'CockroachDB',
+  CLICKHOUSE: 'ClickHouse',
+  DB2: 'IBM Db2',
+  REDSHIFT: 'Redshift',
+  SQLITE: 'SQLite',
+  DUCKDB: 'DuckDB',
+}
+
+const EMBEDDED_TYPES: DatabaseType[] = ['SQLITE', 'DUCKDB']
 
 export const ConnectionFormPage: React.FC = () => {
   const { id } = useParams<{ id: string }>()
@@ -107,10 +135,12 @@ export const ConnectionFormPage: React.FC = () => {
     }))
   }
 
+  const isEmbedded = EMBEDDED_TYPES.includes(form.dbType)
+
   const handleTest = async () => {
     setError(null)
     setTestResult(null)
-    if (!form.password) {
+    if (!isEmbedded && !form.password) {
       setError('Enter the database password to test this connection.')
       return
     }
@@ -147,11 +177,13 @@ export const ConnectionFormPage: React.FC = () => {
     dbTypes.find((d) => d.type === form.dbType)?.supportedSslModes ?? DEFAULT_SSL_MODES[form.dbType]
 
   const dbLabel =
-    form.dbType === 'ORACLE'
-      ? form.oracleConnectionMode === 'SID'
-        ? 'Oracle SID'
-        : 'Oracle Service Name'
-      : 'Database Name'
+    isEmbedded
+      ? 'Database File Path (or :memory:)'
+      : form.dbType === 'ORACLE'
+        ? form.oracleConnectionMode === 'SID'
+          ? 'Oracle SID'
+          : 'Oracle Service Name'
+        : 'Database Name'
 
   if (loading) {
     return (
@@ -207,29 +239,23 @@ export const ConnectionFormPage: React.FC = () => {
           <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             1. Select Database Engine
           </h2>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            {(['POSTGRESQL', 'MYSQL', 'ORACLE', 'SQL_SERVER', 'MARIADB'] as DatabaseType[]).map((type) => {
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
+            {(Object.keys(ENGINE_LABELS) as DatabaseType[]).map((type) => {
               const selected = form.dbType === type
-              const labels: Record<DatabaseType, string> = {
-                POSTGRESQL: 'PostgreSQL',
-                MYSQL: 'MySQL',
-                ORACLE: 'Oracle',
-                SQL_SERVER: 'SQL Server',
-                MARIADB: 'MariaDB',
-              }
+              const emb = EMBEDDED_TYPES.includes(type)
               return (
                 <button
                   key={type}
                   type="button"
                   onClick={() => selectDbType(type)}
-                  className={`rounded-xl border px-3 py-3 text-center transition-all ${
+                  className={`rounded-xl border px-3 py-2.5 text-center transition-all ${
                     selected
                       ? 'border-brand-500 bg-brand-50 dark:bg-brand-950/50 text-brand-700 dark:text-brand-300 ring-2 ring-brand-500/20'
                       : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
-                  <p className="text-sm font-semibold">{labels[type]}</p>
-                  <p className="text-xs text-slate-500 mt-0.5">:{DEFAULT_PORTS[type]}</p>
+                  <p className="text-xs font-semibold">{ENGINE_LABELS[type]}</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">{emb ? 'file / mem' : `:${DEFAULT_PORTS[type]}`}</p>
                 </button>
               )
             })}
@@ -254,29 +280,33 @@ export const ConnectionFormPage: React.FC = () => {
               />
             </div>
 
-            <div>
-              <label className="block text-sm font-medium mb-1.5">Hostname / IP Address *</label>
-              <input
-                required
-                value={form.host}
-                onChange={(e) => setForm({ ...form, host: e.target.value })}
-                placeholder="db.example.com"
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
-              />
-            </div>
+            {!isEmbedded && (
+              <>
+                <div>
+                  <label className="block text-sm font-medium mb-1.5">Hostname / IP Address *</label>
+                  <input
+                    required
+                    value={form.host}
+                    onChange={(e) => setForm({ ...form, host: e.target.value })}
+                    placeholder="db.example.com"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-sm font-medium mb-1.5">Port *</label>
-              <input
-                type="number"
-                required
-                min={1}
-                max={65535}
-                value={form.port}
-                onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
-              />
-            </div>
+                <div>
+                  <label className="block text-sm font-medium mb-1.5">Port *</label>
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    max={65535}
+                    value={form.port}
+                    onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  />
+                </div>
+              </>
+            )}
 
             {form.dbType === 'ORACLE' && (
               <div>
@@ -300,35 +330,47 @@ export const ConnectionFormPage: React.FC = () => {
                 required
                 value={form.databaseName}
                 onChange={(e) => setForm({ ...form, databaseName: e.target.value })}
-                placeholder={form.dbType === 'ORACLE' ? 'XEPDB1 or ORCL' : 'postgres'}
+                placeholder={
+                  isEmbedded
+                    ? ':memory: or ./data/sample.db'
+                    : form.dbType === 'ORACLE'
+                      ? 'XEPDB1 or ORCL'
+                      : form.dbType === 'CLICKHOUSE'
+                        ? 'default'
+                        : 'postgres'
+                }
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
               />
             </div>
 
-            <div>
-              <label className="block text-sm font-medium mb-1.5">Username *</label>
-              <input
-                required
-                value={form.username}
-                onChange={(e) => setForm({ ...form, username: e.target.value })}
-                placeholder="db_readonly_user"
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
-              />
-            </div>
+            {!isEmbedded && (
+              <>
+                <div>
+                  <label className="block text-sm font-medium mb-1.5">Username *</label>
+                  <input
+                    required
+                    value={form.username}
+                    onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    placeholder="db_readonly_user"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-sm font-medium mb-1.5">
-                Password {isEdit ? '(leave blank to keep existing)' : '*'}
-              </label>
-              <input
-                type="password"
-                required={!isEdit}
-                value={form.password}
-                onChange={(e) => setForm({ ...form, password: e.target.value })}
-                placeholder={isEdit ? '•••••••• (unchanged)' : 'Enter database password'}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
-              />
-            </div>
+                <div>
+                  <label className="block text-sm font-medium mb-1.5">
+                    Password {isEdit ? '(leave blank to keep existing)' : '*'}
+                  </label>
+                  <input
+                    type="password"
+                    required={!isEdit}
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder={isEdit ? '•••••••• (unchanged)' : 'Enter database password'}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  />
+                </div>
+              </>
+            )}
 
             <div className="md:col-span-2">
               <label className="block text-sm font-medium mb-1.5">Description</label>
@@ -388,17 +430,19 @@ export const ConnectionFormPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-6 pt-2">
-            <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
-              <input
-                type="checkbox"
-                checked={form.sslEnabled}
-                onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
-                className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
-              />
-              Enable SSL/TLS
-            </label>
+            {!isEmbedded && (
+              <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.sslEnabled}
+                  onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
+                  className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                />
+                Enable SSL/TLS
+              </label>
+            )}
 
-            {form.sslEnabled && (
+            {!isEmbedded && form.sslEnabled && activeSslModes.length > 0 && (
               <div className="flex items-center gap-2">
                 <label className="text-xs font-medium text-slate-500">SSL Mode:</label>
                 <select

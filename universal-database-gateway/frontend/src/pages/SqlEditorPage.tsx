@@ -22,6 +22,12 @@ const SAMPLE_SQL: Record<string, string> = {
   ORACLE: 'SELECT 1 AS status FROM DUAL;\n',
   SQL_SERVER: 'SELECT @@VERSION AS version;\n',
   MARIADB: 'SELECT VERSION();\n',
+  COCKROACHDB: 'SELECT version();\n',
+  CLICKHOUSE: 'SELECT version();\n',
+  DB2: 'SELECT 1 AS status FROM SYSIBM.SYSDUMMY1;\n',
+  REDSHIFT: 'SELECT version();\n',
+  SQLITE: 'SELECT sqlite_version() AS version;\n',
+  DUCKDB: 'SELECT version() AS version;\n',
 }
 
 export const SqlEditorPage: React.FC = () => {

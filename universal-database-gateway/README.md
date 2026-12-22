@@ -2,7 +2,7 @@
 
 Universal Database Gateway is a multi-tenant, browser-based database administration gateway that allows customers to connect, browse, and safely query their own database servers through a single secure web application.
 
-## Supported Databases
+## Supported Databases (11 Engines)
 
 | Engine | Default Port | JDBC Driver | Notes |
 | --- | ---: | --- | --- |
@@ -11,6 +11,12 @@ Universal Database Gateway is a multi-tenant, browser-based database administrat
 | Oracle Database | 1521 | `com.oracle.database.jdbc:ojdbc11` | Supports both `SERVICE_NAME` and `SID` |
 | Microsoft SQL Server | 1433 | `com.microsoft.sqlserver:mssql-jdbc` | Configurable `encrypt` & trust cert |
 | MariaDB | 3306 | `org.mariadb.jdbc:mariadb-java-client` | Multi-queries & local infile disabled |
+| CockroachDB | 26257 | `org.postgresql:postgresql` | Distributed SQL (PG wire-compatible) |
+| ClickHouse | 8123 / 8443 | `com.clickhouse:clickhouse-jdbc` | HTTP/HTTPS analytics OLAP |
+| IBM Db2 | 50000 | `com.ibm.db2:jcc` | Enterprise Db2 (`SYSIBM.SYSDUMMY1`) |
+| Amazon Redshift | 5439 | `com.amazon.redshift:redshift-jdbc42` | Cloud data warehouse |
+| SQLite | embedded | `org.xerial:sqlite-jdbc` | Local file or `:memory:` (path-traversal guarded) |
+| DuckDB | embedded | `org.duckdb:duckdb_jdbc` | In-process analytics SQL or `:memory:` |
 
 ## Key Features
 

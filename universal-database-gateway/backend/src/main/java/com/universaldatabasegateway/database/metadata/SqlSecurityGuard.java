@@ -17,7 +17,7 @@ import java.util.Set;
 public class SqlSecurityGuard {
 
     private static final Set<String> READ_KEYWORDS = Set.of(
-            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES"
+            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "PRAGMA"
     );
 
     private static final Set<String> WRITE_KEYWORDS = Set.of(

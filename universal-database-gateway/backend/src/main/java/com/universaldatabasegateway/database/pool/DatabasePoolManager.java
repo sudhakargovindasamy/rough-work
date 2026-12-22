@@ -55,11 +55,13 @@ public class DatabasePoolManager {
         config.setDriverClassName(connector.getDriverClassName());
         config.setJdbcUrl(connector.buildJdbcUrl(spec));
         config.setDataSourceProperties(connector.buildDriverProperties(spec));
-        config.setUsername(spec.username());
-        config.setPassword(spec.password());
+        if (!spec.dbType().isEmbedded()) {
+            config.setUsername(spec.username());
+            config.setPassword(spec.password());
+        }
         config.setConnectionTestQuery(connector.getValidationQuery());
 
-        int maxPool = Math.max(1, Math.min(poolProps.hardMaxSize(),
+        int maxPool = spec.dbType().isEmbedded() ? 1 : Math.max(1, Math.min(poolProps.hardMaxSize(),
                 spec.maxPoolSize() > 0 ? spec.maxPoolSize() : poolProps.defaultMaxSize()));
         config.setMaximumPoolSize(maxPool);
         config.setMinimumIdle(1);

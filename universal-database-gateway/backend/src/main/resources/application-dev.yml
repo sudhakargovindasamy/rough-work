@@ -9,7 +9,7 @@ gateway:
       allow-loopback: ${GATEWAY_ALLOW_LOOPBACK:true}
       allow-private-ranges: ${GATEWAY_ALLOW_PRIVATE_RANGES:true}
       block-cloud-metadata: true
-      allowed-ports: ${GATEWAY_ALLOWED_PORTS:5432,5433,3306,3307,1521,1522,1433,1434}
+      allowed-ports: ${GATEWAY_ALLOWED_PORTS:5432,5433,6543,3306,3307,1521,1522,1433,1434,26257,8123,8443,50000,5439}
 
 logging:
   level:

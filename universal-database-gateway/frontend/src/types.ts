@@ -1,4 +1,15 @@
-export type DatabaseType = 'POSTGRESQL' | 'MYSQL' | 'ORACLE' | 'SQL_SERVER' | 'MARIADB'
+export type DatabaseType =
+  | 'POSTGRESQL'
+  | 'MYSQL'
+  | 'ORACLE'
+  | 'SQL_SERVER'
+  | 'MARIADB'
+  | 'COCKROACHDB'
+  | 'CLICKHOUSE'
+  | 'DB2'
+  | 'REDSHIFT'
+  | 'SQLITE'
+  | 'DUCKDB'
 export type OracleConnectionMode = 'SERVICE_NAME' | 'SID'
 export type ConnectionStatus = 'CONNECTED' | 'DISCONNECTED' | 'FAILED' | 'TESTING'
 

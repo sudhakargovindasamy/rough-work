@@ -32,11 +32,10 @@ public final class ConnectionDtos {
             @NotNull(message = "Database type is required.")
             DatabaseType dbType,
 
-            @NotBlank(message = "Hostname or IP address is required.")
             @Size(max = 255)
             String host,
 
-            @Min(value = 1, message = "Port must be at least 1.")
+            @Min(value = 0, message = "Port must be at least 0.")
             @Max(value = 65535, message = "Port must be at most 65535.")
             int port,
 
@@ -46,7 +45,6 @@ public final class ConnectionDtos {
 
             OracleConnectionMode oracleConnectionMode,
 
-            @NotBlank(message = "Username is required.")
             @Size(max = 255)
             String username,
 
