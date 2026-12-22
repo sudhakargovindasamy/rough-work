@@ -104,4 +104,66 @@ class DatabaseMetadataAndQueryTest {
         assertThrows(SecurityPolicyException.class, () ->
                 queryService.execute(entity, actor, new ExecuteQueryRequest("DELETE FROM customers", 10, 15, true), true));
     }
+
+    @Test
+    void realHikariPoolExplorerAndQueryWorkForSqliteAndDuckDb() throws Exception {
+        var dbProps = new GatewayDatabaseProperties(
+                new GatewayDatabaseProperties.Pool(5, 20, 300000, 1200000, 100),
+                new GatewayDatabaseProperties.Query(30, 120, 10, 100, 5, 50, false)
+        );
+        var factory = new DatabaseConnectorFactory(List.of(
+                new PostgreSQLConnector(),
+                new com.universaldatabasegateway.database.connector.SQLiteConnector(),
+                new com.universaldatabasegateway.database.connector.DuckDBConnector()
+        ));
+        var poolManager = new DatabasePoolManager(factory, dbProps);
+        var metadataService = new DatabaseMetadataService(poolManager, factory, dbProps);
+        var queryService = new SqlQueryExecutionService(
+                poolManager, new SqlSecurityGuard(),
+                Mockito.mock(QueryHistoryRepository.class),
+                Mockito.mock(AuditService.class), dbProps
+        );
+
+        try {
+            for (DatabaseType type : List.of(DatabaseType.SQLITE, DatabaseType.DUCKDB)) {
+                UUID id = UUID.randomUUID();
+                var spec = new com.universaldatabasegateway.database.connector.DatabaseConnectionSpec(
+                        id, type, "local", 0, ":memory:", null, "", "",
+                        false, null, false, 5000, 15, 1, true
+                );
+                poolManager.openPool(spec);
+
+                try (Connection c = poolManager.borrowConnection(id);
+                     Statement st = c.createStatement()) {
+                    st.execute("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(50))");
+                    st.execute("INSERT INTO items VALUES (1, 'Alpha'), (2, 'Beta')");
+                }
+
+                DatabaseConnection entity = new DatabaseConnection();
+                entity.setId(id);
+                entity.setTenantId(UUID.randomUUID());
+                entity.setDbType(type);
+                entity.setDatabaseName(":memory:");
+                entity.setReadOnly(true);
+                entity.setQueryTimeoutSeconds(15);
+
+                var tables = metadataService.listTables(entity, null, null);
+                assertTrue(tables.stream().anyMatch(t -> t.name().equalsIgnoreCase("items")),
+                        type + " should list table 'items'");
+
+                var page = metadataService.getTableData(entity, null, null, "items", 0, 10, "id", "DESC", null);
+                assertEquals(2, page.rows().size(), type + " should return 2 rows");
+
+                var actor = new AuthenticatedUser(UUID.randomUUID(), entity.getTenantId(), "Acme",
+                        "alice", "alice@acme.test", "Alice", Set.of("ROLE_USER"), "jti-2");
+                var qRes = queryService.execute(entity, actor,
+                        new ExecuteQueryRequest("SELECT name FROM items ORDER BY id", 10, 15, false), false);
+                assertEquals(2, qRes.rowCount(), type + " query should return 2 rows");
+
+                poolManager.closePool(id);
+            }
+        } finally {
+            poolManager.shutdownAll();
+        }
+    }
 }

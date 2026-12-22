@@ -66,9 +66,12 @@ public class DatabasePoolManager {
         config.setMaximumPoolSize(maxPool);
         config.setMinimumIdle(1);
         config.setConnectionTimeout(Math.max(2000L, Math.min(30_000L, spec.connectionTimeoutMs())));
-        config.setIdleTimeout(poolProps.idleTimeoutMs());
+        if (!spec.dbType().isEmbedded()) {
+            config.setIdleTimeout(poolProps.idleTimeoutMs());
+            // Embedded drivers (SQLite/DuckDB) forbid toggling readOnly after connect; enforced via driver props + SqlSecurityGuard
+            config.setReadOnly(spec.readOnly());
+        }
         config.setMaxLifetime(poolProps.maxLifetimeMs());
-        config.setReadOnly(spec.readOnly());
         config.setAutoCommit(true);
 
         // Fail fast so connect endpoint returns meaningful error without hanging
