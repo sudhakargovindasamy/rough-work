@@ -1,0 +1,17 @@
+spring:
+  jpa:
+    show-sql: false
+
+gateway:
+  security:
+    network-policy:
+      # In local development allow loopback and private ranges when explicitly running locally.
+      allow-loopback: ${GATEWAY_ALLOW_LOOPBACK:true}
+      allow-private-ranges: ${GATEWAY_ALLOW_PRIVATE_RANGES:true}
+      block-cloud-metadata: true
+      allowed-ports: ${GATEWAY_ALLOWED_PORTS:5432,5433,3306,3307,1521,1522,1433,1434}
+
+logging:
+  level:
+    com.universaldatabasegateway: INFO
+    org.springframework.security: WARN

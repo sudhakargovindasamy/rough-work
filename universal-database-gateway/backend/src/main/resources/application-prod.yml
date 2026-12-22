@@ -1,0 +1,25 @@
+spring:
+  jpa:
+    show-sql: false
+
+server:
+  forward-headers-strategy: native
+  servlet:
+    session:
+      cookie:
+        secure: true
+
+gateway:
+  security:
+    network-policy:
+      allow-loopback: ${GATEWAY_ALLOW_LOOPBACK:false}
+      allow-private-ranges: ${GATEWAY_ALLOW_PRIVATE_RANGES:false}
+      block-cloud-metadata: true
+    bootstrap:
+      enabled: ${GATEWAY_BOOTSTRAP_ENABLED:false}
+
+springdoc:
+  api-docs:
+    enabled: ${OPENAPI_ENABLED:false}
+  swagger-ui:
+    enabled: ${OPENAPI_ENABLED:false}

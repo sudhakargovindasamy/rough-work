@@ -1,2 +1,14 @@
-# rough-work
-Personal staging &amp; sandbox repo for prototypes and reusable features for production projects.
+# Rough Work
+
+Personal staging and reference repository containing prototypes, experiments, and reusable modules for future and existing production projects.
+
+## Projects
+
+| Folder | Stack | Description | Reusable Features |
+| --- | --- | --- | --- |
+| [`universal-database-gateway/`](universal-database-gateway/) | Java, Spring Boot, React, TypeScript, Tailwind, Monaco | Multi-tenant database gateway supporting PostgreSQL (incl. Supabase), MySQL, Oracle, SQL Server & MariaDB | Pluggable JDBC connector factory, isolated HikariCP pool manager, AES-256-GCM credential encryption, SSRF network policy validator, SQL read-only/injection guard, JWT logout revocation, server-side paginated table explorer, Monaco SQL editor + CSV export, cross-platform start/recovery scripts |
+
+## Rules
+
+- Keep each project or experiment in its own top-level folder.
+- Never commit `.env` files, API keys, database passwords, or build artifacts (`target/`, `node_modules/`, `dist/`).

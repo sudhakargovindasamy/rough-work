@@ -1,0 +1,25 @@
+[Unit]
+Description=Universal Database Gateway Backend
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=udg
+Group=udg
+WorkingDirectory=/opt/universal-db-gateway
+EnvironmentFile=/etc/universal-db-gateway/gateway.env
+ExecStart=/usr/bin/java -Xms512m -Xmx1536m -XX:+UseG1GC -jar /opt/universal-db-gateway/universal-database-gateway-1.0.0.jar
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=10
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/universal-db-gateway
+
+[Install]
+WantedBy=multi-user.target

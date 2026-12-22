@@ -1,0 +1,39 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:udg_test;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: false
+
+gateway:
+  security:
+    jwt:
+      secret: dGVzdC1qd3Qtc2VjcmV0LWtleS1mb3ItYXV0b21hdGVkLXRlc3RzLW9ubHktMzJieXRlcw==
+      issuer: universal-database-gateway-test
+      expiration-minutes: 60
+    encryption:
+      master-key-base64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+      key-version: v1
+    bootstrap:
+      enabled: false
+    rate-limit:
+      enabled: false
+    network-policy:
+      allow-loopback: true
+      allow-private-ranges: true
+      block-cloud-metadata: true
+      allowed-ports: 5432,5433,3306,3307,1521,1522,1433,1434
+
+logging:
+  level:
+    root: WARN
+    com.universaldatabasegateway: INFO
