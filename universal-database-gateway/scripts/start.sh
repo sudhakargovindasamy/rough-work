@@ -2,11 +2,14 @@
 set -euo pipefail
 
 # Universal Database Gateway - Zero-Stress Automated Linux / Ubuntu Launcher
-# Automatically detects and installs missing tools:
-#   - Java 21+ (openjdk-21-jdk via apt)
-#   - Node.js 20 LTS & npm
-#   - Apache Maven (if JAR needs building)
-#   - Local PostgreSQL (if chosen & missing) + service start + DB/user setup
+# Modeled after resilient network-download + offline-cache deployment patterns:
+#   STEP 1: Ask your setup & login choices (only once - saved in .env)
+#   STEP 2: Detect & auto-download/install missing tools from network (or scripts/.cache):
+#           - Java 21+ (apt openjdk-21-jdk -> direct Oracle JDK 23.0.2 .deb fallback)
+#           - Node.js 20 LTS (NodeSource -> apt fallback)
+#           - Local PostgreSQL (only if Local DB chosen)
+#   STEP 3: Create local DB/user (if Local DB chosen) & ensure service is running
+#   STEP 4: Build backend JAR (auto-installs Maven if missing) & start both servers
 #
 # Usage: ./scripts/start.sh [dev|prod]
 
@@ -16,7 +19,15 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BACKEND_DIR="${ROOT_DIR}/backend"
 FRONTEND_DIR="${ROOT_DIR}/frontend"
 ENV_FILE="${ROOT_DIR}/.env"
+CACHE_DIR="${SCRIPT_DIR}/.cache"
 JAR_PATH="${BACKEND_DIR}/target/universal-database-gateway-1.0.0.jar"
+
+JDK_MIN_MAJOR=21
+JDK_VERSION="23.0.2"
+JDK_DEB="jdk-${JDK_VERSION}_linux-x64_bin.deb"
+JDK_URL="https://download.oracle.com/java/23/archive/${JDK_DEB}"
+
+mkdir -p "$CACHE_DIR"
 
 step() {
   echo
@@ -29,6 +40,12 @@ ok()   { printf '  \033[32m[OK]\033[0m   %s\n' "$*"; }
 warn() { printf '  \033[33m[WARN]\033[0m %s\n' "$*"; }
 err()  { printf '  \033[31m[ERR]\033[0m  %s\n' "$*" >&2; }
 
+download_file() {
+  local url="$1" dest="$2"
+  info "Downloading: $url"
+  curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 -o "${dest}.part" "$url" && mv -f "${dest}.part" "$dest"
+}
+
 apt_install() {
   if command -v apt-get >/dev/null 2>&1; then
     info "Installing $* using apt-get (you may be asked for your sudo password)..."
@@ -40,7 +57,25 @@ apt_install() {
 }
 
 get_java_major() {
-  java -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p' | head -n1
+  "$1" -version 2>&1 | awk -F'"' '/version/ && !f {print $2; f=1}' | cut -d. -f1
+}
+
+find_java() {
+  local best="" best_v=0 c v
+  local -a cands=()
+  [[ -n "${JAVA_HOME:-}" ]] && cands+=("${JAVA_HOME}/bin/java")
+  command -v java >/dev/null 2>&1 && cands+=("$(readlink -f "$(command -v java)")")
+  for d in /usr/lib/jvm/* /opt/java/* /opt/jdk*; do
+    [[ -x "${d}/bin/java" ]] && cands+=("${d}/bin/java")
+  done
+  for c in "${cands[@]}"; do
+    [[ -x "$c" ]] || continue
+    v="$(get_java_major "$c" || echo 0)"
+    if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= JDK_MIN_MAJOR && v > best_v )); then
+      best="$c"; best_v="$v"
+    fi
+  done
+  echo "$best"
 }
 
 read_confirmed_pw() {
@@ -74,55 +109,26 @@ echo
 echo "=============================================================="
 echo "  UNIVERSAL DATABASE GATEWAY - AUTO SETUP & LAUNCHER"
 echo "=============================================================="
-echo "  Relax! This script finds missing software (Java, Node.js,"
-echo "  Maven, PostgreSQL), installs it for you, guides setup in"
-echo "  plain English, and starts the app automatically."
+echo "  First, answer a few quick questions (only ONCE)."
+echo "  Then relax while this script detects & downloads any missing"
+echo "  tools (Java, Node.js, Maven, PostgreSQL) and starts the app!"
 
-# 1. Auto-find or auto-install Java 21+
-step "1" "Checking Java 21+ (required for backend)"
-JAVA_OK=0
-if command -v java >/dev/null 2>&1; then
-  JV="$(get_java_major || echo 0)"
-  if [[ -n "$JV" ]] && (( JV >= 21 )); then
-    JAVA_OK=1
-    ok "Found Java ${JV}: $(command -v java)"
-  else
-    warn "Found older Java ${JV}. Need Java 21+."
-  fi
-fi
+# ==============================================================
+# STEP 1: Ask User Setup & Login Choices FIRST
+# ==============================================================
+step "1" "Your Database & Login Details (.env setup)"
+IS_FIRST_RUN=0
+USE_LOCAL_DB=0
 
-if (( JAVA_OK == 0 )); then
-  warn "Installing OpenJDK 21 automatically..."
-  apt_install openjdk-21-jdk || { err "Please install Java 21+ manually and re-run."; exit 1; }
-  JV="$(get_java_major || echo 0)"
-  ok "Java ${JV} installed and ready."
-fi
-
-# 2. Auto-find or auto-install Node.js & npm
-step "2" "Checking Node.js & npm (required for frontend website)"
-if ! command -v npm >/dev/null 2>&1; then
-  warn "Node.js / npm not found. Installing Node.js 20 LTS automatically..."
-  if command -v apt-get >/dev/null 2>&1; then
-    apt_install curl ca-certificates || true
-    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - || true
-    apt_install nodejs || apt_install nodejs npm
-  else
-    err "Please install Node.js 20+ manually and re-run."
-    exit 1
-  fi
-fi
-ok "Using Node $(node -v) / npm $(npm -v)"
-
-# 3. Guided .env setup OR load existing .env
-step "3" "Database & Login Setup (.env file)"
 if [[ ! -f "$ENV_FILE" ]]; then
+  IS_FIRST_RUN=1
   echo
   warn "First-time setup! We only ask these questions ONCE."
-  echo "  Next time you run this script, it starts automatically."
+  echo "  Next time you run this script, it starts right away."
   echo
   echo "  QUESTION A: Where should the app store its users & saved connections?"
-  echo "    (Customer data always stays on customer databases - NOT here.)"
-  echo "    [1] Local PostgreSQL on THIS server (script installs it if missing!)"
+  echo "    (Customer business data stays on customer databases - NOT here.)"
+  echo "    [1] Local PostgreSQL on THIS server (auto-installs if missing!)"
   echo "    [2] Cloud PostgreSQL (Supabase, Neon, AWS RDS, Render)"
   echo
 
@@ -134,24 +140,12 @@ if [[ ! -f "$ENV_FILE" ]]; then
   done
 
   if [[ "$DB_CHOICE" == "1" ]]; then
+    USE_LOCAL_DB=1
     DB_URL="jdbc:postgresql://localhost:5432/universal_db_gateway"
     DB_USER="udg_app"
-
-    # Auto-install PostgreSQL if missing
-    if ! command -v psql >/dev/null 2>&1 || ! systemctl list-unit-files 'postgresql*.service' >/dev/null 2>&1; then
-      warn "Local PostgreSQL is NOT installed yet. Installing automatically..."
-      apt_install postgresql postgresql-client || { err "Install PostgreSQL manually or choose option 2 (Cloud DB)."; exit 1; }
-    fi
-    if command -v systemctl >/dev/null 2>&1; then
-      info "Ensuring PostgreSQL service is running..."
-      sudo systemctl enable --now postgresql || true
-      ok "PostgreSQL service active."
-    fi
-
     echo
     echo "  QUESTION B: Choose a password for the app's database user 'udg_app'"
-    echo "    - This is NOT your Ubuntu login password."
-    echo "    - Make up a new strong password (example: Gateway@2026!) and remember it."
+    echo "    - This is NOT your Ubuntu login password. Make up a new one (example: Gateway@2026!)."
     echo "    - Characters stay hidden while typing (normal for security)."
     read_confirmed_pw "Enter password for 'udg_app' (min 8 chars)" 8
     DB_PASS="$REPLY"
@@ -187,7 +181,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
 
   echo
   echo "  QUESTION C: Create your first WEBSITE login account (Admin)"
-  echo "    - Use these details to sign in at http://localhost:5173"
+  echo "    - You will type this username & password in your browser at http://localhost:5173"
   echo "    - Press Enter to accept the [default] in brackets."
   read -r -p "  Admin username [default: admin]: " ADMIN_USER
   ADMIN_USER="${ADMIN_USER:-admin}"
@@ -219,16 +213,8 @@ GATEWAY_BOOTSTRAP_ADMIN_EMAIL=${ADMIN_EMAIL}
 GATEWAY_BOOTSTRAP_ADMIN_PASSWORD=${ADMIN_PASS}
 EOF
   chmod 600 "$ENV_FILE"
-  ok "Saved settings to: ${ENV_FILE} (chmod 600)"
+  ok "Saved your setup details to: ${ENV_FILE} (chmod 600)"
   warn "Keep a safe backup of .env (it holds the key that unlocks saved DB passwords)."
-
-  if [[ "$DB_CHOICE" == "1" ]]; then
-    info "Creating local PostgreSQL user 'udg_app' & database 'universal_db_gateway'..."
-    ESC_PASS="${DB_PASS//\'/\'\'}"
-    sudo -u postgres psql -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='udg_app') THEN CREATE ROLE udg_app WITH LOGIN PASSWORD '${ESC_PASS}'; END IF; END \$\$;"
-    sudo -u postgres psql -c "CREATE DATABASE universal_db_gateway OWNER udg_app;" 2>/dev/null || true
-    ok "Local PostgreSQL database setup complete."
-  fi
 else
   ok "Using existing setup file: ${ENV_FILE}"
   info "(To start completely fresh, delete .env and drop universal_db_gateway DB.)"
@@ -240,11 +226,66 @@ source "$ENV_FILE"
 set +a
 export SPRING_PROFILES_ACTIVE="$MODE"
 
-if [[ "${DB_URL:-}" == *"localhost:5432"* || "${DB_URL:-}" == *"127.0.0.1:5432"* ]] && command -v systemctl >/dev/null 2>&1; then
-  sudo systemctl start postgresql 2>/dev/null || true
+if [[ "${DB_URL:-}" == *"localhost:5432"* || "${DB_URL:-}" == *"127.0.0.1:5432"* ]]; then
+  USE_LOCAL_DB=1
 fi
 
-# 4. Build backend JAR & install frontend packages automatically if missing
+# ==============================================================
+# STEP 2: Auto-Detect & Auto-Download Missing Software
+# ==============================================================
+step "2" "Checking & Downloading Required Software"
+
+JAVA_BIN="$(find_java)"
+if [[ -z "$JAVA_BIN" ]]; then
+  warn "No JDK ${JDK_MIN_MAJOR}+ found. Installing automatically..."
+  if ! apt_install openjdk-21-jdk; then
+    PKG="${SCRIPT_DIR}/${JDK_DEB}"
+    [[ -f "$PKG" ]] || PKG="${CACHE_DIR}/${JDK_DEB}"
+    [[ -f "$PKG" ]] || download_file "$JDK_URL" "$PKG"
+    sudo dpkg -i "$PKG" || sudo apt-get install -f -y
+  fi
+  JAVA_BIN="$(find_java)"
+  [[ -n "$JAVA_BIN" ]] || { err "Could not install Java ${JDK_MIN_MAJOR}+."; exit 1; }
+fi
+ok "Java $(get_java_major "$JAVA_BIN") ready: ${JAVA_BIN}"
+
+if ! command -v npm >/dev/null 2>&1; then
+  warn "Node.js / npm not found. Installing Node.js 20 LTS automatically..."
+  apt_install curl ca-certificates || true
+  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - || true
+  apt_install nodejs || apt_install nodejs npm
+fi
+ok "Node $(node -v) / npm $(npm -v) ready."
+
+if (( USE_LOCAL_DB == 1 )); then
+  if ! command -v psql >/dev/null 2>&1 || ! systemctl list-unit-files 'postgresql*.service' >/dev/null 2>&1; then
+    warn "Local PostgreSQL is NOT installed yet. Installing automatically..."
+    apt_install postgresql postgresql-client || { err "Install PostgreSQL manually or switch .env to Cloud DB."; exit 1; }
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    info "Ensuring PostgreSQL service is running..."
+    sudo systemctl enable --now postgresql || true
+    ok "PostgreSQL service active."
+  fi
+else
+  info "Using Cloud PostgreSQL (skipping local PostgreSQL check/install)."
+fi
+
+# ==============================================================
+# STEP 3: Create Local PostgreSQL User & DB (First Run Only)
+# ==============================================================
+if (( IS_FIRST_RUN == 1 && USE_LOCAL_DB == 1 )); then
+  step "3" "Creating App Database & User in Local PostgreSQL"
+  info "Creating role 'udg_app' & database 'universal_db_gateway'..."
+  ESC_PASS="${DB_PASSWORD//\'/\'\'}"
+  sudo -u postgres psql -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='udg_app') THEN CREATE ROLE udg_app WITH LOGIN PASSWORD '${ESC_PASS}'; END IF; END \$\$;"
+  sudo -u postgres psql -c "CREATE DATABASE universal_db_gateway OWNER udg_app;" 2>/dev/null || true
+  ok "Local PostgreSQL database setup complete."
+fi
+
+# ==============================================================
+# STEP 4: Build (if missing) & Start Servers
+# ==============================================================
 step "4" "Preparing & Starting Servers"
 if [[ ! -f "$JAR_PATH" ]]; then
   if ! command -v mvn >/dev/null 2>&1; then
@@ -274,7 +315,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 info "Starting backend server on http://localhost:${SERVER_PORT:-8080} ..."
-java -jar "$JAR_PATH" &
+"$JAVA_BIN" -jar "$JAR_PATH" &
 BACKEND_PID=$!
 
 sleep 3

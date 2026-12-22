@@ -1,9 +1,12 @@
 # Universal Database Gateway - Zero-Stress Automated Windows Launcher
-# Automatically detects and installs missing tools:
-#   - Java 21+ (Eclipse Temurin via winget)
-#   - Node.js LTS (via winget)
-#   - Apache Maven (downloaded locally if JAR needs building)
-#   - Local PostgreSQL (via winget + service start + DB/user setup)
+# Modeled after resilient network-download + offline-cache deployment patterns:
+#   STEP 1: Ask your setup & login choices (only once - saved in .env)
+#   STEP 2: Detect & auto-download/install missing tools from network (or scripts\.cache):
+#           - Java 21+ (winget -> direct Oracle JDK 23.0.2 zip fallback)
+#           - Node.js 20 LTS (winget -> direct Node.js zip fallback)
+#           - Local PostgreSQL (only if Local DB chosen: offline .exe unattended -> winget)
+#   STEP 3: Create local DB/user (if Local DB chosen) & ensure service is running
+#   STEP 4: Build backend JAR (auto-downloads Maven if missing) & start both servers
 #
 # Usage: .\scripts\start.ps1 [-Mode dev|prod] [-SkipDbCheck]
 
@@ -18,7 +21,23 @@ $RootDir = (Resolve-Path "$PSScriptRoot\..").Path
 $BackendDir = Join-Path $RootDir "backend"
 $FrontendDir = Join-Path $RootDir "frontend"
 $EnvFile = Join-Path $RootDir ".env"
+$CacheDir = Join-Path $PSScriptRoot ".cache"
 $JarPath = Join-Path $BackendDir "target\universal-database-gateway-1.0.0.jar"
+
+$JDK_MIN_MAJOR = 21
+$JDK_VERSION = "23.0.2"
+$JDK_ZIP = "jdk-${JDK_VERSION}_windows-x64_bin.zip"
+$JDK_URL = "https://download.oracle.com/java/23/archive/$JDK_ZIP"
+
+$NODE_VERSION = "20.18.1"
+$NODE_ZIP = "node-v${NODE_VERSION}-win-x64.zip"
+$NODE_URL = "https://nodejs.org/dist/v${NODE_VERSION}/$NODE_ZIP"
+
+$MVN_VERSION = "3.9.9"
+$MVN_ZIP = "apache-maven-${MVN_VERSION}-bin.zip"
+$MVN_URL = "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MVN_VERSION}/$MVN_ZIP"
+
+if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null }
 
 function Write-Step($num, $title) {
     Write-Host ""
@@ -37,32 +56,57 @@ function Refresh-ProcessPath {
     $env:Path = "$machinePath;$userPath"
 }
 
+function Download-File {
+    param([string]$Url, [string]$Dest)
+    $part = "$Dest.part"
+    $maxRetries = 5
+    for ($i = 1; $i -le $maxRetries; $i++) {
+        try {
+            Write-Info "Downloading ($i/$maxRetries): $Url"
+            Invoke-WebRequest -Uri $Url -OutFile $part -TimeoutSec 180 -UseBasicParsing
+            Move-Item -LiteralPath $part -Destination $Dest -Force
+            return $true
+        } catch {
+            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            Write-Warn "Download attempt $i failed: $($_.Exception.Message)"
+            if ($i -eq $maxRetries) { return $false }
+            Start-Sleep -Seconds 5
+        }
+    }
+    return $false
+}
+
 function Has-Winget {
     return [bool](Get-Command winget -ErrorAction SilentlyContinue)
 }
 
 function Install-WithWinget([string]$PackageId, [string]$FriendlyName) {
-    if (-not (Has-Winget)) {
-        Write-Err "Windows Package Manager (winget) is not available on this PC."
-        Write-Info "Please install $FriendlyName manually, then re-run this script."
-        return $false
-    }
-    Write-Info "Installing $FriendlyName automatically using winget (this may take 1-3 minutes)..."
-    Write-Info "If Windows shows a Yes/No permission popup (UAC), click YES."
+    if (-not (Has-Winget)) { return $false }
+    Write-Info "Trying winget install for $FriendlyName..."
     & winget install --id $PackageId -e --source winget --accept-source-agreements --accept-package-agreements
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn "winget returned exit code $LASTEXITCODE for $FriendlyName."
-    }
+    $ok = ($LASTEXITCODE -eq 0)
     Refresh-ProcessPath
-    return $true
+    return $ok
+}
+
+function Get-JavaMajorVersion([string]$JavaExePath) {
+    try {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $out = (& $JavaExePath -version 2>&1 | Out-String)
+        $ErrorActionPreference = $prevPref
+        if ($out -match 'version "(\d+)') { return [int]$Matches[1] }
+    } catch {}
+    return 0
 }
 
 function Find-JavaExe {
-    if ($env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\java.exe")) {
-        return "$env:JAVA_HOME\bin\java.exe"
-    }
-    $cmd = Get-Command java -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
+    $candidates = @()
+    if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME "bin\java.exe") }
+    $machHome = [Environment]::GetEnvironmentVariable("JAVA_HOME", "Machine")
+    if ($machHome) { $candidates += (Join-Path $machHome "bin\java.exe") }
+    $cmd = Get-Command java.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
 
     $searchRoots = @(
         "C:\Program Files\Java",
@@ -74,32 +118,131 @@ function Find-JavaExe {
     )
     foreach ($root in $searchRoots) {
         if (Test-Path $root) {
-            $found = Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName "bin\java.exe" } |
-                Where-Object { Test-Path $_ } |
-                Select-Object -First 1
-            if ($found) { return $found }
+            Get-ChildItem $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates += (Join-Path $_.FullName "bin\java.exe")
+            }
         }
+    }
+
+    $bestPath = $null
+    $bestVer = 0
+    foreach ($c in ($candidates | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath $c) {
+            $v = Get-JavaMajorVersion $c
+            if ($v -ge $JDK_MIN_MAJOR -and $v -gt $bestVer) {
+                $bestVer = $v
+                $bestPath = $c
+            }
+        }
+    }
+    return $bestPath
+}
+
+function Ensure-Java21 {
+    $found = Find-JavaExe
+    if ($found) { return $found }
+
+    Write-Warn "No JDK $JDK_MIN_MAJOR+ found. Auto-downloading/installing now..."
+    # 1. Check offline zip/exe in scripts\ or scripts\.cache\
+    $offlineExe = Get-ChildItem $PSScriptRoot -Filter "jdk-*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($offlineExe) {
+        Write-Info "Running offline JDK installer: $($offlineExe.Name)"
+        Start-Process -FilePath $offlineExe.FullName -ArgumentList "/s" -Wait
+        $found = Find-JavaExe
+        if ($found) { return $found }
+    }
+
+    # 2. Try winget first (fast when available on Windows 10/11)
+    if (Install-WithWinget "EclipseAdoptium.Temurin.21.JDK" "Java 21 (Eclipse Temurin)") {
+        $found = Find-JavaExe
+        if ($found) { return $found }
+    }
+
+    # 3. Direct network download fallback (works on Windows Server without winget!)
+    $localZip = Join-Path $PSScriptRoot $JDK_ZIP
+    $cacheZip = Join-Path $CacheDir $JDK_ZIP
+    $zipPath = if (Test-Path -LiteralPath $localZip) { $localZip } else { $cacheZip }
+    if (-not (Test-Path -LiteralPath $zipPath)) {
+        if (-not (Download-File $JDK_URL $zipPath)) {
+            Write-Err "Could not download JDK $JDK_VERSION from network."
+            Write-Info "Manual option: Download $JDK_ZIP into $PSScriptRoot and re-run."
+            exit 1
+        }
+    }
+    $installDir = Join-Path $env:USERPROFILE ".jdks\jdk-$JDK_VERSION"
+    Write-Info "Extracting JDK $JDK_VERSION to $installDir ..."
+    $tmp = Join-Path $CacheDir "jdk-extract"
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
+    $inner = @(Get-ChildItem -LiteralPath $tmp -Directory)
+    if ($inner.Count -eq 1) {
+        $parent = Split-Path -Parent $installDir
+        if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+        Move-Item -LiteralPath $inner[0].FullName -Destination $installDir
+    }
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $javaExe = Join-Path $installDir "bin\java.exe"
+    if (-not (Test-Path $javaExe)) {
+        Write-Err "JDK extraction failed."
+        exit 1
+    }
+    return $javaExe
+}
+
+function Find-NpmExe {
+    $cmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($c in @("C:\Program Files\nodejs\npm.cmd", (Join-Path $env:USERPROFILE ".udg-tools\node\npm.cmd"))) {
+        if (Test-Path $c) { return $c }
     }
     return $null
 }
 
-function Get-JavaMajorVersion([string]$JavaExePath) {
-    try {
-        $prevPref = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        $out = (& $JavaExePath -version 2>&1 | Out-String)
-        $ErrorActionPreference = $prevPref
-        if ($out -match 'version "(\d+)') {
-            return [int]$Matches[1]
+function Ensure-NodeNpm {
+    $npm = Find-NpmExe
+    if ($npm) { return $npm }
+
+    Write-Warn "Node.js / npm not found. Auto-downloading/installing now..."
+    if (Install-WithWinget "OpenJS.NodeJS.LTS" "Node.js LTS") {
+        $npm = Find-NpmExe
+        if ($npm) { return $npm }
+    }
+
+    # Direct network download fallback (works on Windows Server without winget or admin!)
+    $localZip = Join-Path $PSScriptRoot $NODE_ZIP
+    $cacheZip = Join-Path $CacheDir $NODE_ZIP
+    $zipPath = if (Test-Path -LiteralPath $localZip) { $localZip } else { $cacheZip }
+    if (-not (Test-Path -LiteralPath $zipPath)) {
+        if (-not (Download-File $NODE_URL $zipPath)) {
+            Write-Err "Could not download Node.js $NODE_VERSION from network."
+            Write-Info "Manual option: Download $NODE_ZIP from nodejs.org into $PSScriptRoot and re-run."
+            exit 1
         }
-    } catch {}
-    return 0
+    }
+    $nodeDir = Join-Path $env:USERPROFILE ".udg-tools\node"
+    Write-Info "Extracting Node.js $NODE_VERSION to $nodeDir ..."
+    $tmp = Join-Path $CacheDir "node-extract"
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
+    $inner = @(Get-ChildItem -LiteralPath $tmp -Directory)
+    if ($inner.Count -eq 1) {
+        $parent = Split-Path -Parent $nodeDir
+        if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if (Test-Path $nodeDir) { Remove-Item $nodeDir -Recurse -Force }
+        Move-Item -LiteralPath $inner[0].FullName -Destination $nodeDir
+    }
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $npm = Join-Path $nodeDir "npm.cmd"
+    if (-not (Test-Path $npm)) {
+        Write-Err "Node.js extraction failed."
+        exit 1
+    }
+    return $npm
 }
 
 function Find-PsqlExe {
-    $cmd = Get-Command psql -ErrorAction SilentlyContinue
+    $cmd = Get-Command psql.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $pgBin = Get-ChildItem "C:\Program Files\PostgreSQL\*\bin\psql.exe" -ErrorAction SilentlyContinue |
         Sort-Object FullName -Descending | Select-Object -First 1
@@ -116,19 +259,18 @@ function Ensure-PostgresServiceRunning {
     $svc = Find-PostgresService
     if (-not $svc) { return $false }
     if ($svc.Status -ne "Running") {
-        Write-Info "PostgreSQL service '$($svc.Name)' is stopped. Starting it now..."
+        Write-Info "PostgreSQL service '$($svc.Name)' is stopped. Starting it..."
         try {
             Start-Service -Name $svc.Name -ErrorAction Stop
             Start-Sleep -Seconds 2
             Write-Ok "Started PostgreSQL service '$($svc.Name)'."
         } catch {
-            Write-Warn "Could not start '$($svc.Name)' automatically (needs Administrator rights)."
-            Write-Info "Trying elevated start prompt (click YES if Windows asks)..."
+            Write-Info "Requesting Administrator prompt to start '$($svc.Name)'..."
             try {
                 Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -Command Start-Service '$($svc.Name)'"
                 Start-Sleep -Seconds 2
             } catch {
-                Write-Err "Failed to start PostgreSQL service. Open Services (services.msc) and start '$($svc.Name)'."
+                Write-Err "Could not start '$($svc.Name)'. Start it from services.msc."
                 return $false
             }
         }
@@ -139,26 +281,22 @@ function Ensure-PostgresServiceRunning {
 }
 
 function Ensure-MavenExe {
-    $cmd = Get-Command mvn -ErrorAction SilentlyContinue
+    $cmd = Get-Command mvn.cmd -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
-    $localMvn = Join-Path $env:USERPROFILE ".m2\apache-maven-3.9.9\bin\mvn.cmd"
+    $localMvn = Join-Path $env:USERPROFILE ".m2\apache-maven-${MVN_VERSION}\bin\mvn.cmd"
     if (Test-Path $localMvn) { return $localMvn }
 
-    Write-Info "Apache Maven not found. Downloading portable Maven 3.9.9 automatically..."
+    $cacheZip = Join-Path $CacheDir $MVN_ZIP
+    if (-not (Test-Path $cacheZip)) {
+        if (-not (Download-File $MVN_URL $cacheZip)) {
+            Write-Err "Could not download Apache Maven $MVN_VERSION."
+            return $null
+        }
+    }
     $m2Dir = Join-Path $env:USERPROFILE ".m2"
     if (-not (Test-Path $m2Dir)) { New-Item -ItemType Directory -Force -Path $m2Dir | Out-Null }
-    $zip = Join-Path $env:TEMP "apache-maven-3.9.9-bin.zip"
-    try {
-        Invoke-WebRequest -Uri "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip" -OutFile $zip -UseBasicParsing
-        Expand-Archive -Path $zip -DestinationPath $m2Dir -Force
-        Remove-Item $zip -Force -ErrorAction SilentlyContinue
-        if (Test-Path $localMvn) {
-            Write-Ok "Maven 3.9.9 ready at $localMvn"
-            return $localMvn
-        }
-    } catch {
-        Write-Err "Could not download Maven automatically: $($_.Exception.Message)"
-    }
+    Expand-Archive -LiteralPath $cacheZip -DestinationPath $m2Dir -Force
+    if (Test-Path $localMvn) { return $localMvn }
     return $null
 }
 
@@ -207,66 +345,25 @@ Write-Host ""
 Write-Host "==============================================================" -ForegroundColor Cyan
 Write-Host "  UNIVERSAL DATABASE GATEWAY - AUTO SETUP & LAUNCHER" -ForegroundColor Cyan
 Write-Host "==============================================================" -ForegroundColor Cyan
-Write-Host "  Relax! This script finds missing software (Java, Node.js,"
-Write-Host "  Maven, PostgreSQL), installs it for you, guides setup in"
-Write-Host "  plain English, and starts the app automatically."
+Write-Host "  First, answer a few quick questions (only ONCE)."
+Write-Host "  Then relax while this script detects & downloads any missing"
+Write-Host "  tools (Java, Node.js, Maven, PostgreSQL) and starts the app!"
 
-# 1. Auto-find or auto-install Java 21+
-Write-Step "1" "Checking Java 21+ (required for backend)"
-$JavaExe = Find-JavaExe
-$JavaVer = if ($JavaExe) { Get-JavaMajorVersion $JavaExe } else { 0 }
+# ==============================================================
+# STEP 1: Ask User Setup & Login Choices FIRST
+# ==============================================================
+Write-Step "1" "Your Database & Login Details (.env setup)"
+$isFirstRun = -not (Test-Path $EnvFile)
+$useLocalDb = $false
 
-if (-not $JavaExe -or $JavaVer -lt 21) {
-    if ($JavaExe) {
-        Write-Warn "Found older Java $JavaVer at $JavaExe (need Java 21+)."
-    } else {
-        Write-Warn "Java was NOT found on this PC. Installing Java 21 automatically..."
-    }
-    $okInstall = Install-WithWinget "EclipseAdoptium.Temurin.21.JDK" "Java 21 (Eclipse Temurin)"
-    if ($okInstall) {
-        $JavaExe = Find-JavaExe
-        $JavaVer = if ($JavaExe) { Get-JavaMajorVersion $JavaExe } else { 0 }
-    }
-    if (-not $JavaExe -or $JavaVer -lt 21) {
-        Write-Err "Java 21+ could not be installed automatically."
-        Write-Info "Download JDK 21 from: https://adoptium.net/temurin/releases/?version=21"
-        exit 1
-    }
-}
-$env:JAVA_HOME = Split-Path (Split-Path $JavaExe -Parent) -Parent
-Write-Ok "Using Java $JavaVer at: $JavaExe"
-
-# 2. Auto-find or auto-install Node.js / npm
-Write-Step "2" "Checking Node.js & npm (required for frontend website)"
-$NpmExe = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
-if (-not $NpmExe) {
-    Write-Warn "Node.js / npm was NOT found. Installing Node.js LTS automatically..."
-    Install-WithWinget "OpenJS.NodeJS.LTS" "Node.js LTS" | Out-Null
-    $NpmExe = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
-    if (-not $NpmExe -and (Test-Path "C:\Program Files\nodejs\npm.cmd")) {
-        $NpmExe = "C:\Program Files\nodejs\npm.cmd"
-        $env:Path = "C:\Program Files\nodejs;$env:Path"
-    }
-    if (-not $NpmExe) {
-        Write-Err "Node.js could not be installed automatically."
-        Write-Info "Download Node.js LTS from: https://nodejs.org/"
-        exit 1
-    }
-}
-Write-Ok "Using npm at: $NpmExe"
-
-# 3. Guided .env setup OR load existing .env
-Write-Step "3" "Database & Login Setup (.env file)"
-$PsqlExe = Find-PsqlExe
-
-if (-not (Test-Path $EnvFile)) {
+if ($isFirstRun) {
     Write-Host ""
     Write-Host "  First-time setup! We only ask these questions ONCE." -ForegroundColor Yellow
-    Write-Host "  Next time you run this script, it starts automatically."
+    Write-Host "  Next time you click start.bat, it starts right away."
     Write-Host ""
     Write-Host "  QUESTION A: Where should the app store its users & saved connections?" -ForegroundColor White
-    Write-Host "    (Customer data always stays on customer databases - NOT here.)" -ForegroundColor Gray
-    Write-Host "    [1] Local PostgreSQL on THIS PC (script installs it if missing!)"
+    Write-Host "    (Customer business data stays on customer databases - NOT here.)" -ForegroundColor Gray
+    Write-Host "    [1] Local PostgreSQL on THIS PC (auto-installs if missing!)"
     Write-Host "    [2] Cloud PostgreSQL (Supabase, Neon, AWS RDS, Render)"
     Write-Host ""
 
@@ -278,25 +375,9 @@ if (-not (Test-Path $EnvFile)) {
     }
 
     if ($dbChoice -eq "1") {
+        $useLocalDb = $true
         $dbUrl = "jdbc:postgresql://localhost:5432/universal_db_gateway"
         $dbUser = "udg_app"
-
-        # Auto-install PostgreSQL if missing on this PC
-        if (-not (Find-PostgresService) -and -not $PsqlExe) {
-            Write-Host ""
-            Write-Warn "PostgreSQL is NOT installed on this PC yet."
-            $installPg = Read-Host "  Install PostgreSQL 17 automatically now? (y/n) [default: y]"
-            if ([string]::IsNullOrWhiteSpace($installPg) -or $installPg -match "^[Yy]$") {
-                Install-WithWinget "PostgreSQL.PostgreSQL.17" "PostgreSQL 17" | Out-Null
-                $PsqlExe = Find-PsqlExe
-            } else {
-                Write-Err "Local PostgreSQL is required for option 1. Re-run and choose option 2 for Cloud DB (Supabase)."
-                exit 1
-            }
-        }
-        Ensure-PostgresServiceRunning | Out-Null
-        $PsqlExe = Find-PsqlExe
-
         Write-Host ""
         Write-Host "  QUESTION B: Choose a password for the app's database user 'udg_app'" -ForegroundColor White
         Write-Host "    - This is NOT your Windows password. Make up a new one (example: Gateway@2026!)." -ForegroundColor Gray
@@ -334,7 +415,7 @@ if (-not (Test-Path $EnvFile)) {
 
     Write-Host ""
     Write-Host "  QUESTION C: Create your first WEBSITE login account (Admin)" -ForegroundColor White
-    Write-Host "    - Use these details to sign in at http://localhost:5173" -ForegroundColor Gray
+    Write-Host "    - You will type this username & password in your browser at http://localhost:5173" -ForegroundColor Gray
     Write-Host "    - Press Enter to accept the [default] in brackets." -ForegroundColor Gray
     $adminUser = (Read-Host "  Admin username [default: admin]").Trim()
     if ([string]::IsNullOrWhiteSpace($adminUser)) { $adminUser = "admin" }
@@ -364,36 +445,8 @@ GATEWAY_BOOTSTRAP_ADMIN_EMAIL=$adminEmail
 GATEWAY_BOOTSTRAP_ADMIN_PASSWORD=$adminPass
 "@ | Set-Content -Path $EnvFile -Encoding ASCII
 
-    Write-Ok "Saved settings to: $EnvFile"
+    Write-Ok "Saved your setup details to: $EnvFile"
     Write-Warn "Keep a safe backup of .env (it holds the key that unlocks saved DB passwords)."
-
-    if ($dbChoice -eq "1" -and $PsqlExe) {
-        Write-Host ""
-        Write-Host "  AUTO-SETUP: Creating 'udg_app' user & 'universal_db_gateway' database..." -ForegroundColor White
-        Write-Info "Enter your existing PostgreSQL 'postgres' master password below (hidden)."
-        Write-Info "(Forgot it? Press Ctrl+C and run: .\scripts\recover.ps1 -> option 8)"
-        $escPass = $dbPass -replace "'", "''"
-        $dbCreated = $false
-        for ($attempt = 1; $attempt -le 2; $attempt++) {
-            $pgMaster = Read-PlainSecret "  Password for PostgreSQL user 'postgres'"
-            $env:PGPASSWORD = $pgMaster
-            try {
-                & $PsqlExe -U postgres -h localhost -p 5432 -v ON_ERROR_STOP=1 -c "DO `$`$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='udg_app') THEN CREATE ROLE udg_app WITH LOGIN PASSWORD '$escPass'; END IF; END `$`$;" 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    & $PsqlExe -U postgres -h localhost -p 5432 -c "CREATE DATABASE universal_db_gateway OWNER udg_app;" 2>$null
-                    $dbCreated = $true
-                    Write-Ok "Local PostgreSQL user 'udg_app' and database 'universal_db_gateway' are ready!"
-                    break
-                }
-            } finally {
-                Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-            }
-            Write-Warn "Could not authenticate as 'postgres' (attempt $attempt of 2)."
-        }
-        if (-not $dbCreated) {
-            Write-Warn "Database auto-creation was skipped. Once you have the 'postgres' password, run deploy\setup-postgres.sql or option 8 in .\scripts\recover.ps1."
-        }
-    }
 } else {
     Write-Ok "Using existing setup file: $EnvFile"
     Write-Info "(To start completely fresh, delete .env and drop universal_db_gateway DB.)"
@@ -401,13 +454,96 @@ GATEWAY_BOOTSTRAP_ADMIN_PASSWORD=$adminPass
 
 Read-EnvFile $EnvFile
 $env:SPRING_PROFILES_ACTIVE = $Mode
-
-# Ensure local PostgreSQL is running on repeat launches too
-if (-not $SkipDbCheck -and $env:DB_URL -match "localhost:5432|127\.0\.0\.1:5432") {
-    Ensure-PostgresServiceRunning | Out-Null
+if ($env:DB_URL -match "localhost:5432|127\.0\.0\.1:5432") {
+    $useLocalDb = $true
 }
 
-# 4. Build backend JAR if missing (auto-downloads Maven if needed!)
+# ==============================================================
+# STEP 2: Auto-Detect & Auto-Download Missing Software
+# ==============================================================
+Write-Step "2" "Checking & Downloading Required Software"
+
+$JavaExe = Ensure-Java21
+$env:JAVA_HOME = Split-Path (Split-Path $JavaExe -Parent) -Parent
+Write-Ok "Java $(Get-JavaMajorVersion $JavaExe) ready: $JavaExe"
+
+$NpmExe = Ensure-NodeNpm
+$nodeDir = Split-Path -Parent $NpmExe
+if ($env:Path -notlike "*$nodeDir*") { $env:Path = "$nodeDir;$env:Path" }
+Write-Ok "Node.js / npm ready: $NpmExe"
+
+$installedPgMasterPass = $null
+if ($useLocalDb -and -not $SkipDbCheck) {
+    $PsqlExe = Find-PsqlExe
+    if (-not (Find-PostgresService) -and -not $PsqlExe) {
+        Write-Warn "Local PostgreSQL is NOT installed on this PC yet."
+        $offlinePg = Get-ChildItem $PSScriptRoot -Filter "postgresql-*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($offlinePg) {
+            Write-Info "Found offline installer: $($offlinePg.Name)"
+            $newPgSuper = Read-ConfirmedPassword "  Choose a new PostgreSQL 'postgres' master password (min 8 chars)" 8
+            Write-Info "Installing PostgreSQL unattended (may take 2-3 minutes)..."
+            Start-Process -FilePath $offlinePg.FullName -ArgumentList "--mode unattended --unattendedmodeui none --superpassword `"$newPgSuper`" --serverport 5432" -Wait
+            $installedPgMasterPass = $newPgSuper
+            $PsqlExe = Find-PsqlExe
+        } else {
+            $installPg = Read-Host "  Install PostgreSQL 17 automatically via winget now? (y/n) [default: y]"
+            if ([string]::IsNullOrWhiteSpace($installPg) -or $installPg -match "^[Yy]$") {
+                if (-not (Install-WithWinget "PostgreSQL.PostgreSQL.17" "PostgreSQL 17")) {
+                    Write-Err "winget unavailable. Download PostgreSQL installer from: https://www.enterprisedb.com/downloads/postgres-postgresql-downloads"
+                    Write-Info "Save it as scripts\postgresql-*-windows-x64.exe and re-run for automatic unattended install."
+                    exit 1
+                }
+                $PsqlExe = Find-PsqlExe
+            } else {
+                Write-Err "Local PostgreSQL is required for your saved DB_URL."
+                exit 1
+            }
+        }
+    }
+    Ensure-PostgresServiceRunning | Out-Null
+    $PsqlExe = Find-PsqlExe
+    Write-Ok "Local PostgreSQL checked."
+} else {
+    Write-Info "Using Cloud PostgreSQL (skipping local PostgreSQL check/install)."
+}
+
+# ==============================================================
+# STEP 3: Setup Local PostgreSQL User & Database (First Run Only)
+# ==============================================================
+if ($isFirstRun -and $useLocalDb -and $PsqlExe) {
+    Write-Step "3" "Creating App Database & User in Local PostgreSQL"
+    $escPass = $env:DB_PASSWORD -replace "'", "''"
+    $dbCreated = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $pgMaster = if ($installedPgMasterPass -and $attempt -eq 1) {
+            $installedPgMasterPass
+        } else {
+            Write-Info "Enter your existing PostgreSQL 'postgres' master password (hidden)."
+            Write-Info "(Forgot it? Press Ctrl+C and run scripts\recover.bat -> option 8)"
+            Read-PlainSecret "  Password for PostgreSQL user 'postgres'"
+        }
+        $env:PGPASSWORD = $pgMaster
+        try {
+            & $PsqlExe -U postgres -h localhost -p 5432 -v ON_ERROR_STOP=1 -c "DO `$`$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='udg_app') THEN CREATE ROLE udg_app WITH LOGIN PASSWORD '$escPass'; END IF; END `$`$;" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                & $PsqlExe -U postgres -h localhost -p 5432 -c "CREATE DATABASE universal_db_gateway OWNER udg_app;" 2>$null
+                $dbCreated = $true
+                Write-Ok "Local PostgreSQL user 'udg_app' and database 'universal_db_gateway' are ready!"
+                break
+            }
+        } finally {
+            Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        }
+        Write-Warn "Could not authenticate as 'postgres' (attempt $attempt of 2)."
+    }
+    if (-not $dbCreated) {
+        Write-Warn "Database auto-creation skipped. Run deploy\setup-postgres.sql later or scripts\recover.bat -> option 8."
+    }
+}
+
+# ==============================================================
+# STEP 4: Build (if missing) & Start Servers
+# ==============================================================
 Write-Step "4" "Preparing & Starting Servers"
 if (-not (Test-Path $JarPath)) {
     $MvnExe = Ensure-MavenExe
@@ -422,7 +558,6 @@ if (-not (Test-Path $JarPath)) {
     Write-Ok "Backend JAR ready."
 }
 
-# Install frontend deps if missing
 if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
     Write-Info "Installing frontend packages (first time takes ~30 seconds)..."
     & $NpmExe --prefix $FrontendDir install
@@ -431,7 +566,6 @@ if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
     Write-Ok "Frontend packages ready."
 }
 
-# Launch Backend & Frontend
 $port = if ($env:SERVER_PORT) { $env:SERVER_PORT } else { "8080" }
 Write-Info "Opening BACKEND window (http://localhost:$port)..."
 $backendCmd = "Set-Location '$BackendDir'; " +
@@ -442,7 +576,7 @@ Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd
 
 Start-Sleep -Seconds 3
 Write-Info "Opening FRONTEND window (http://localhost:5173)..."
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$FrontendDir'; & '$NpmExe' run dev"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$FrontendDir'; `$env:Path='$nodeDir;'+`$env:Path; & '$NpmExe' run dev"
 
 Write-Host ""
 Write-Host "==============================================================" -ForegroundColor Green
@@ -452,5 +586,5 @@ Write-Host "    Health Check : http://localhost:$port/actuator/health" -Foregrou
 Write-Host "    Login user   : $($env:GATEWAY_BOOTSTRAP_ADMIN_USERNAME)" -ForegroundColor White
 Write-Host ""
 Write-Host "  Forgot a password or need help?" -ForegroundColor Yellow
-Write-Host "    Run: powershell -ExecutionPolicy Bypass -File .\scripts\recover.ps1" -ForegroundColor Gray
+Write-Host "    Double-click scripts\recover.bat" -ForegroundColor Gray
 Write-Host "==============================================================" -ForegroundColor Green

@@ -13,6 +13,7 @@ frontend/dist/
 !deploy/.env.example
 *.pem
 *.key
+scripts/.cache/
 
 # IDE & OS
 .idea/
